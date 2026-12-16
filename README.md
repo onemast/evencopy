@@ -61,6 +61,7 @@ Choosing a schedule creates a task in Windows Task Scheduler (under `\Evencopy\`
 - **Not a versioned backup.** There is one copy, kept in sync. There is no history to go back to.
 - **Backing up a whole drive works.** Add the drive itself (`D:\`) under folders to back up and it is stored in a subfolder named after its letter, for example `J:\D`. The Recycle Bin and System Volume Information are always skipped.
 - **Files in use.** Apps that are open can lock a few of their files. Those are listed after the run and picked up next time. Running the backup with apps closed avoids it.
+- **Antivirus warnings.** The exe is not code signed and is built with ps2exe, so a few antivirus engines may flag it by mistake, and Windows SmartScreen may warn on first run (More info, then Run anyway). Microsoft Defender and most major engines report it clean: see the [VirusTotal scan of 1.0.0](https://www.virustotal.com/gui/file/4781b0469eb13321020e7ed8525e26d2924b7df3844b95ed6f3f64c72fec51d5). The full source is in this repo if you want to check it or build the exe yourself.
 
 ## Building the exe
 
