@@ -1,0 +1,10 @@
+# Personal config and runtime files
+config.ini
+log.txt
+backup.lock
+
+# Build output - exe ships via GitHub Releases
+Evencopy.exe
+
+# Design files
+_assets/
