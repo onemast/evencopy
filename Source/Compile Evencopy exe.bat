@@ -18,7 +18,7 @@ powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -Command ^
 -product 'Evencopy' ^
 -company 'Onemast' ^
 -copyright '(c) 2026 Onemast' ^
--version '1.0.0.0' ^
+-version '1.0.1.0' ^
 -noConsole -STA -DPIAware -noOutput"
 
 echo.

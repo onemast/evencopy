@@ -1,14 +1,14 @@
 # Evencopy - WPF window over a Robocopy mirror engine, driven by config.ini
-$appVersion = '1.0.0'
+$appVersion = '1.0.1'
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Drawing, System.Windows.Forms
 
 # /auto = scheduled run: no window, back up quietly, speak up only on problems
 $script:autoMode = ($args -contains '/auto')
 
-# /schedule = started by the app itself with admin rights, only to register the Windows task
+# Started by the app itself with admin rights: /schedule registers the Windows task, /snapshot makes drive snapshots
 $script:startArgs = @($args)
-$script:helperMode = ($script:startArgs.Count -gt 0 -and $script:startArgs[0] -eq '/schedule')
+$script:helperMode = ($script:startArgs.Count -gt 0 -and $script:startArgs[0] -in @('/schedule', '/snapshot'))
 $script:autoLoop = $false
 $script:lastOutcome = $null
 $script:lastMessage = ''
@@ -48,6 +48,65 @@ public static class SBNative {
     public static void BringToFront(IntPtr hwnd) {
         if (IsIconic(hwnd)) ShowWindow(hwnd, 9);
         SetForegroundWindow(hwnd);
+    }
+
+    // Folder link, used to reach a drive snapshot by a normal path
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    static extern bool CreateSymbolicLinkW(string link, string target, int flags);
+    public static void MakeLink(string link, string target) {
+        if (!CreateSymbolicLinkW(link, target, 1)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    }
+
+    // Files a program changed without closing them: Windows still lists their old time or size, so a normal copy skips them.
+    // Opening a file for its details only shows the real ones. Returns those whose backup copy differs. Changes nothing
+    [StructLayout(LayoutKind.Sequential)]
+    struct FILE_DETAILS {
+        public uint Attributes, CreatedLow, CreatedHigh, ReadLow, ReadHigh, WriteLow, WriteHigh;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
+    [DllImport("kernel32.dll")]
+    static extern bool GetFileInformationByHandle(IntPtr handle, out FILE_DETAILS details);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+    public static volatile bool StopSearch;
+    public static System.Threading.Tasks.Task<string[]> FindChangedOpen(string source, string backup) {
+        return System.Threading.Tasks.Task.Run(() => {
+            var found = new System.Collections.Generic.List<string>();
+            var folders = new System.Collections.Generic.Stack<string[]>();
+            folders.Push(new string[] { source, backup });
+            while (folders.Count > 0 && !StopSearch) {
+                string[] pair = folders.Pop();
+                try {
+                    // Folders that are not in the backup were left out on purpose
+                    if (!System.IO.Directory.Exists(pair[1])) continue;
+                    foreach (var e in new System.IO.DirectoryInfo(pair[0]).EnumerateFileSystemInfos()) {
+                        if (StopSearch) break;
+                        if ((e.Attributes & System.IO.FileAttributes.ReparsePoint) != 0) continue;
+                        try {
+                            string copy = System.IO.Path.Combine(pair[1], e.Name);
+                            if ((e.Attributes & System.IO.FileAttributes.Directory) != 0) { folders.Push(new string[] { e.FullName, copy }); continue; }
+                            IntPtr h = CreateFileW(e.FullName, 0, 7, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+                            if (h == new IntPtr(-1)) continue;
+                            FILE_DETAILS d;
+                            bool ok = GetFileInformationByHandle(h, out d);
+                            CloseHandle(h);
+                            if (!ok) continue;
+                            long size = ((long)d.SizeHigh << 32) | d.SizeLow;
+                            long time = ((long)d.WriteHigh << 32) | d.WriteLow;
+                            if (size == ((System.IO.FileInfo)e).Length && time == e.LastWriteTimeUtc.ToFileTimeUtc()) continue;
+                            var b = new System.IO.FileInfo(copy);
+                            if (!b.Exists) continue;
+                            if (b.Length == size && Math.Abs(b.LastWriteTimeUtc.ToFileTimeUtc() - time) <= 20000000) continue;
+                            found.Add(e.FullName);
+                        } catch { }
+                    }
+                } catch { }
+            }
+            return found.ToArray();
+        });
     }
 
     // Volume serial number of a drive root such as "J:\", used to recognise the backup drive under any letter
@@ -172,6 +231,7 @@ UseFatTimestamps=Yes   ; Yes or No  -> /FFT
 ExcludeJunctions=Yes   ; Yes or No  -> /XJ
 ExcludeSystem=Yes      ; Yes or No  -> /XA:S
 CopyDesktopIni=Yes     ; Yes or No  -> copy desktop.ini even when ExcludeSystem=Yes
+OpenFiles=No           ; Yes or No  -> copy files in use from a drive snapshot, needs admin rights
 '@
     Set-Content -Path $script:configPath -Value $iniContent -Encoding UTF8
 }
@@ -239,6 +299,7 @@ function Get-Config {
         XJ           = $true
         XS           = $true
         DesktopIni   = $true
+        OpenFiles    = $false
     }
 
     if ($ini.ContainsKey("Options")) {
@@ -259,6 +320,7 @@ function Get-Config {
                 'ExcludeJunctions' { $cfg.XJ = $yes }
                 'ExcludeSystem'    { $cfg.XS = $yes }
                 'CopyDesktopIni'   { $cfg.DesktopIni = $yes }
+                'OpenFiles'        { $cfg.OpenFiles = $yes }
             }
         }
     }
@@ -279,6 +341,9 @@ function Get-Config {
             }
         }
     }
+
+    # Copying open files takes a drive snapshot, which Windows only allows with admin rights
+    $cfg.Schedule.Admin = $cfg.OpenFiles
 
     if (-not $Raw) {
         if ($cfg.Sources.Count -eq 0) { throw "Nothing to back up yet. Open Settings to add folders." }
@@ -309,6 +374,7 @@ function Save-Config {
     $lines += (& $opt 'ExcludeJunctions' (& $yn $cfg.XJ) 'Yes or No  -> /XJ')
     $lines += (& $opt 'ExcludeSystem' (& $yn $cfg.XS) 'Yes or No  -> /XA:S')
     $lines += (& $opt 'CopyDesktopIni' (& $yn $cfg.DesktopIni) 'Yes or No  -> copy desktop.ini even when ExcludeSystem=Yes')
+    $lines += (& $opt 'OpenFiles' (& $yn $cfg.OpenFiles) 'Yes or No  -> copy files in use from a drive snapshot, needs admin rights')
     if ($cfg.Schedule) {
         $lines += @('', '[Schedule]')
         $lines += (& $opt 'Frequency' $cfg.Schedule.Frequency 'Manual, Hourly, Daily, Weekly')
@@ -492,7 +558,7 @@ function Get-BackupTask {
 }
 
 # One window per install folder: opening it again brings the open window forward and quits
-# Scheduled runs and the admin helper are not counted, so a backup is never skipped
+# Scheduled runs and the admin helpers are not counted, so a backup is never skipped
 if (-not $env:EVENCOPY_NOUI -and -not $script:autoMode -and -not $script:helperMode) {
     $firstWindow = $false
     $script:instanceMutex = New-Object System.Threading.Mutex($false, ('Local\' + (Get-TaskName)), [ref]$firstWindow)
@@ -551,11 +617,12 @@ function Set-BackupSchedule {
     if (-not $user) { $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name }
     $parts = New-ScheduleParts $schedule
     $about = "Evencopy scheduled run for $($script:appDir)"
+    $level = $(if ($schedule.Admin) { 'Highest' } else { 'Limited' })
     if ($schedule.SignedOut) {
         Register-ScheduledTask -TaskName $name -TaskPath $script:taskPath -Action $parts.Action -Trigger $parts.Trigger `
-            -Settings $parts.Settings -User $user -Password $password -RunLevel Limited -Description $about -Force | Out-Null
+            -Settings $parts.Settings -User $user -Password $password -RunLevel $level -Description $about -Force | Out-Null
     } else {
-        $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+        $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel $level
         Register-ScheduledTask -TaskName $name -TaskPath $script:taskPath -Action $parts.Action -Trigger $parts.Trigger `
             -Settings $parts.Settings -Principal $principal -Description $about -Force | Out-Null
     }
@@ -579,6 +646,7 @@ function Test-ScheduleChange {
     if ($new.Frequency -eq 'Manual') { return ([bool]$task -or $old.Frequency -ne 'Manual') }
     if (-not $task) { return $true }
     if ($script:exePath -and @($task.Actions)[0].Execute -ine $script:exePath) { return $true }
+    if (([string]$task.Principal.RunLevel -eq 'Highest') -ne [bool]$new.Admin) { return $true }
     if ($old.Frequency -ne $new.Frequency -or [bool]$old.SignedOut -ne [bool]$new.SignedOut) { return $true }
     if ($new.Frequency -in @('Daily', 'Weekly') -and $old.Time -ne $new.Time) { return $true }
     if ($new.Frequency -eq 'Weekly' -and $old.Day -ne $new.Day) { return $true }
@@ -588,7 +656,8 @@ function Test-ScheduleChange {
 # Apply a schedule, going through the admin helper only when Windows requires it
 function Update-BackupSchedule {
     param($old, $new, $task)
-    $needsAdmin = ($new.SignedOut -or $old.SignedOut -or ($task -and [string]$task.Principal.LogonType -eq 'Password'))
+    $needsAdmin = ($new.SignedOut -or $old.SignedOut -or ($new.Admin -and $new.Frequency -ne 'Manual') -or
+        ($task -and ([string]$task.Principal.LogonType -eq 'Password' -or [string]$task.Principal.RunLevel -eq 'Highest')))
     if (-not $needsAdmin) {
         try {
             Set-BackupSchedule $new
@@ -600,13 +669,9 @@ function Update-BackupSchedule {
     Invoke-ElevatedSchedule $new
 }
 
-# Run this same app with admin rights just to register the task. The password is asked for in there,
-# so it is never passed on a command line or written to a file
-function Invoke-ElevatedSchedule {
-    param($schedule)
-    $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $line = '/schedule ' + $schedule.Frequency + ' ' + $schedule.Time + ' ' + $schedule.Day + ' ' +
-        $(if ($schedule.SignedOut) { '1' } else { '0' }) + ' "' + $user + '"'
+# Start this app again with admin rights. Returns the process, throws when the prompt is refused
+function Start-ElevatedHelper {
+    param([string]$line)
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.UseShellExecute = $true
     $psi.Verb = 'runas'
@@ -619,13 +684,23 @@ function Invoke-ElevatedSchedule {
         $psi.Arguments = '-NoProfile -STA -ExecutionPolicy Bypass -File "' + (Join-Path $script:appDir 'Evencopy.ps1') + '" ' + $line
     }
     try {
-        $helper = [System.Diagnostics.Process]::Start($psi)
+        return [System.Diagnostics.Process]::Start($psi)
     } catch {
         $inner = $_.Exception
         while ($inner.InnerException) { $inner = $inner.InnerException }
         if ($inner.NativeErrorCode -eq 1223) { throw "the admin prompt was cancelled." }
         throw
     }
+}
+
+# Run this same app with admin rights just to register the task. The password is asked for in there,
+# so it is never passed on a command line or written to a file
+function Invoke-ElevatedSchedule {
+    param($schedule)
+    $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $line = '/schedule ' + $schedule.Frequency + ' ' + $schedule.Time + ' ' + $schedule.Day + ' ' +
+        $(if ($schedule.SignedOut) { '1' } else { '0' }) + ' "' + $user + '" ' + $(if ($schedule.Admin) { '1' } else { '0' })
+    $helper = Start-ElevatedHelper $line
     # Keep the window painted while the password is being typed
     while (-not $helper.HasExited) {
         [System.Windows.Forms.Application]::DoEvents()
@@ -697,11 +772,11 @@ function Show-PasswordDialog {
     return $script:pw.Done
 }
 
-# Admin helper: "/schedule <frequency> <HH:mm> <day> <0|1> <user>". Returns the exit code
+# Admin helper: "/schedule <frequency> <HH:mm> <day> <signed out 0|1> <user> <admin 0|1>". Returns the exit code
 function Invoke-ScheduleHelper {
     param([string[]]$helperArgs)
     try {
-        $schedule = @{ Frequency = $helperArgs[1]; Time = $helperArgs[2]; Day = $helperArgs[3]; SignedOut = ($helperArgs[4] -eq '1') }
+        $schedule = @{ Frequency = $helperArgs[1]; Time = $helperArgs[2]; Day = $helperArgs[3]; SignedOut = ($helperArgs[4] -eq '1'); Admin = ($helperArgs[6] -eq '1') }
         $user = $helperArgs[5]
         if ($schedule.Frequency -notin @('Manual', 'Hourly', 'Daily', 'Weekly') -or -not $user) { return 1 }
         if ($schedule.SignedOut -and $schedule.Frequency -ne 'Manual') {
@@ -709,7 +784,8 @@ function Invoke-ScheduleHelper {
             Grant-TaskAccess $user 'FRFX'
         } else {
             Set-BackupSchedule $schedule $user
-            if ($schedule.Frequency -ne 'Manual') { Grant-TaskAccess $user 'FA' }
+            # A task with admin rights can be seen and started by its owner, but only changed with admin approval
+            if ($schedule.Frequency -ne 'Manual') { Grant-TaskAccess $user $(if ($schedule.Admin) { 'FRFX' } else { 'FA' }) }
         }
         return 0
     } catch {
@@ -782,12 +858,13 @@ function Format-Bytes {
 # Pull Copied / Skipped / Extras file counts from a Robocopy summary
 function Get-RoboStats {
     param([string]$robocopyText)
-    $stats = @{ Copied = "0"; Skipped = "0"; Extras = "0"; Total = "0"; TotalBytes = [long]0; CopiedBytes = [long]0 }
+    $stats = @{ Copied = "0"; Skipped = "0"; Extras = "0"; Failed = "0"; Total = "0"; TotalBytes = [long]0; CopiedBytes = [long]0 }
     $m = [regex]::Match($robocopyText, 'Files\s*:\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)')
     if ($m.Success) {
         $stats.Total   = $m.Groups[1].Value
         $stats.Copied  = $m.Groups[2].Value
         $stats.Skipped = $m.Groups[3].Value
+        $stats.Failed  = $m.Groups[5].Value
         $stats.Extras  = $m.Groups[6].Value
     }
     # Sizes: total considered and actually copied, exact because the run uses /BYTES
@@ -876,6 +953,134 @@ function Get-RoboArgs {
     if ($cfg.ExcludeDirs.Count -gt 0) { $ini += '/XD'; $ini += $cfg.ExcludeDirs }
 
     return @{ Scan = $scan; Copy = $copy; Ini = $ini }
+}
+
+# -----------------------------------------
+# Drive snapshots (for files in use)
+# -----------------------------------------
+
+# Lists the snapshot of a run in progress, so one left behind by a crash is removed by the next run
+$script:snapshotFile = Join-Path $script:appDir 'snapshot.txt'
+
+# True when the app runs with admin rights
+function Test-Admin {
+    $me = New-Object System.Security.Principal.WindowsPrincipal ([System.Security.Principal.WindowsIdentity]::GetCurrent())
+    return $me.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Plain-language reason for a refused snapshot
+function Get-SnapshotReason {
+    param([int]$code)
+    switch ($code) {
+        1 { return 'Windows denied access' }
+        4 { return 'this drive does not support snapshots' }
+        6 { return 'not enough free space on the drive' }
+        8 { return 'the drive already has too many snapshots' }
+        9 { return 'another snapshot was being made' }
+        default { return "Windows error $code" }
+    }
+}
+
+# Snapshot a drive and link to it. Returns its id and the link folder, throws a readable reason when refused
+function Open-Snapshot {
+    param([string]$letter, [string]$linkFolder = $env:TEMP)
+    $made = ([wmiclass]'root\cimv2:Win32_ShadowCopy').Create(($letter + ':\'), 'ClientAccessible')
+    if ($made.ReturnValue -ne 0) { throw (Get-SnapshotReason $made.ReturnValue) }
+    $snap = @{ Id = [string]$made.ShadowID; Link = (Join-Path $linkFolder ('Evencopy_snapshot_' + $PID)) }
+    try {
+        Add-Content -LiteralPath $script:snapshotFile -Value ($snap.Id + '|' + $snap.Link) -Encoding UTF8
+        $device = [string](Get-WmiObject Win32_ShadowCopy -Filter "ID='$($snap.Id)'").DeviceObject
+        [SBNative]::MakeLink($snap.Link, $device + '\')
+    } catch {
+        $why = $_.Exception.Message
+        Close-Snapshot $snap
+        throw $why
+    }
+    return $snap
+}
+
+# Remove a snapshot and its link. Never throws: one that stays behind is still listed for the next run
+function Close-Snapshot {
+    param($snap)
+    if ($snap.Id -notmatch '^\{[0-9A-Fa-f-]{36}\}$') { return }
+    try {
+        # Only ever the link itself, never through it
+        $link = New-Object System.IO.DirectoryInfo $snap.Link
+        if ($link.Exists -and ($link.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $link.Delete() }
+    } catch {}
+    try {
+        $shadow = Get-WmiObject Win32_ShadowCopy -Filter "ID='$($snap.Id)'"
+        if ($shadow) { $shadow.Delete() }
+        $left = @(Get-Content -LiteralPath $script:snapshotFile -ErrorAction SilentlyContinue | Where-Object { $_ -and -not $_.StartsWith($snap.Id) })
+        if ($left.Count -gt 0) { Set-Content -LiteralPath $script:snapshotFile -Value $left -Encoding UTF8 }
+        elseif (Test-Path -LiteralPath $script:snapshotFile) { Remove-Item -LiteralPath $script:snapshotFile -Force }
+    } catch {}
+}
+
+# Remove snapshots a crashed run left behind
+function Clear-OldSnapshots {
+    if (-not (Test-Path -LiteralPath $script:snapshotFile) -or -not (Test-Admin)) { return }
+    foreach ($line in @(Get-Content -LiteralPath $script:snapshotFile)) {
+        $parts = $line.Split('|', 2)
+        if ($parts.Count -eq 2) { Close-Snapshot @{ Id = $parts[0]; Link = $parts[1] } }
+    }
+}
+
+# Admin helper for a backup started by hand: "/snapshot <pipe name>". Takes "open <letter>" and "close" from the app
+# Ends when the app closes the pipe, also when the app crashed, and never leaves a snapshot behind
+function Invoke-SnapshotHelper {
+    param([string[]]$helperArgs)
+    $snap = $null
+    try {
+        $pipe = New-Object System.IO.Pipes.NamedPipeClientStream '.', $helperArgs[1], ([System.IO.Pipes.PipeDirection]::InOut)
+        $pipe.Connect(30000)
+        $reader = New-Object System.IO.StreamReader $pipe
+        $writer = New-Object System.IO.StreamWriter $pipe
+        $writer.AutoFlush = $true
+        try { Clear-OldSnapshots } catch {}
+        while ($null -ne ($line = $reader.ReadLine())) {
+            if ($snap) { Close-Snapshot $snap; $snap = $null }
+            if ($line -cmatch '^open ([A-Z])$') {
+                $letter = $Matches[1]
+                try {
+                    # A folder every account can reach, because the admin may be a different user
+                    $snap = Open-Snapshot $letter ([System.Environment]::GetFolderPath('CommonApplicationData'))
+                    $writer.WriteLine('ok ' + $snap.Link)
+                } catch {
+                    $writer.WriteLine('no ' + ($_.Exception.Message -replace '\s+', ' '))
+                }
+            }
+        }
+        return 0
+    } catch {
+        return 1
+    } finally {
+        if ($snap) { Close-Snapshot $snap }
+    }
+}
+
+# Ask for admin approval and start the snapshot helper for this run. Without approval the run goes on without it
+function Start-SnapshotHelper {
+    $name = 'Evencopy_' + [guid]::NewGuid().ToString('N')
+    $pipe = New-Object System.IO.Pipes.NamedPipeServerStream $name, ([System.IO.Pipes.PipeDirection]::InOut), 1,
+        ([System.IO.Pipes.PipeTransmissionMode]::Byte), ([System.IO.Pipes.PipeOptions]::Asynchronous)
+    try {
+        $joined = $pipe.WaitForConnectionAsync()
+        $proc = Start-ElevatedHelper ('/snapshot ' + $name)
+        return @{ Pipe = $pipe; Joined = $joined; Proc = $proc; Reader = $null; Writer = $null; Reply = $null; Letter = '' }
+    } catch {
+        $pipe.Dispose()
+        return $null
+    }
+}
+
+# Remove the snapshot of the current run, through the helper when that made it. Never throws
+function Close-RunSnapshot {
+    param($r)
+    if (-not $r.Snap) { return }
+    if ($r.Helper) { try { $r.Helper.Writer.WriteLine('close') } catch {} }
+    else { Close-Snapshot $r.Snap }
+    $r.Snap = $null
 }
 
 # -----------------------------------------
@@ -1082,8 +1287,8 @@ $xaml = @'
             </StackPanel>
             <StackPanel HorizontalAlignment="Right" VerticalAlignment="Top">
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,1,0,0">
-                    <TextBlock x:Name="DestText" Foreground="#C9CCD1" FontSize="13" VerticalAlignment="Center"/>
-                    <ComboBox x:Name="DestBox" MinWidth="200" Margin="10,0,0,0" ToolTip="Choose the drive that receives the backup"/>
+                    <TextBlock x:Name="DestText" Text="Backing up to" Foreground="#C9CCD1" FontSize="13" VerticalAlignment="Center"/>
+                    <ComboBox x:Name="DestBox" MinWidth="200" MaxWidth="310" Margin="10,0,0,0" ToolTip="Choose the drive that receives the backup"/>
                 </StackPanel>
                 <TextBlock x:Name="DestFree" Foreground="#8B8F98" FontSize="11.5" HorizontalAlignment="Right" Margin="0,4,0,0"/>
             </StackPanel>
@@ -1275,13 +1480,12 @@ function Update-Dest {
         $ui.DestBox.Items.Clear()
         $state = Get-DestState $cfg
         if ($state.State -eq 'nonletter') {
-            # Network or relative destination: nothing to pick from, show it as text
-            $ui.DestBox.Visibility = 'Collapsed'
-            $ui.DestText.Text = "Backing up to " + $cfg.DestRoot
-            return
+            # Network or relative destination: selected at the top of the list, with the connected drives below it
+            $item = New-Object Windows.Controls.ComboBoxItem
+            $item.Content = [string]$cfg.DestRoot
+            [void]$ui.DestBox.Items.Add($item)
+            $ui.DestBox.SelectedItem = $item
         }
-        $ui.DestBox.Visibility = 'Visible'
-        $ui.DestText.Text = "Backing up to"
         $current = $state.Letter
 
         # One entry per connected drive, plus the configured one when it is not connected
@@ -1321,6 +1525,8 @@ function Update-Dest {
         } elseif ($state.State -eq 'missing') {
             $ui.DestFree.Text = "Drive not connected"
             $ui.DestFree.Foreground = $colors.Red
+        } elseif ($state.State -eq 'nonletter') {
+            if (([string]$cfg.DestRoot).StartsWith('\\')) { $ui.DestFree.Text = "Network location" }
         } else {
             $drive = New-Object System.IO.DriveInfo $current
             if ($drive.IsReady) {
@@ -1457,6 +1663,9 @@ function Clear-Run {
     if ($r.Proc -and -not $r.Proc.HasExited) {
         try { $r.Proc.Kill(); [void]$r.Proc.WaitForExit(5000) } catch {}
     }
+    [SBNative]::StopSearch = $true
+    Close-RunSnapshot $r
+    if ($r.Helper) { try { $r.Helper.Pipe.Dispose() } catch {} }
     if (Test-Path -LiteralPath $r.OutFile) { Remove-Item -LiteralPath $r.OutFile -Force -ErrorAction SilentlyContinue }
     if ($r.LockFile -and (Test-Path -LiteralPath $r.LockFile)) { Remove-Item -LiteralPath $r.LockFile -Force -ErrorAction SilentlyContinue }
     $script:lastLog = $r.Cfg.LogFile
@@ -1593,7 +1802,7 @@ function Start-NextCopy {
     $r = $script:run
     while ($true) {
         $r.Index++
-        if ($r.Index -ge $r.Cfg.Sources.Count) { Complete-Run; return }
+        if ($r.Index -ge $r.Cfg.Sources.Count) { Start-OpenFiles; return }
         $src = $r.Cfg.Sources[$r.Index]
         $name = Get-DestName $src
         if (-not $r.ToCopy.ContainsKey($src)) {
@@ -1641,10 +1850,11 @@ function Complete-Folder {
         Select-Object -Unique
     foreach ($e in $errLines) { $r.Errors.Add("$name : $e") }
 
-    $line = "$name Copied=" + $stats.Copied + " Skipped=" + $stats.Skipped + " Extras=" + $stats.Extras +
-        " CopiedSize=" + (Format-Bytes $stats.CopiedBytes) + " TotalSize=" + (Format-Bytes $stats.TotalBytes)
-    if ($exit -gt 3) { $line += " ERR(" + $exit + ")" }
-    $r.Summary.Add($line)
+    $f = @{ Src = $src; Name = $name; Exit = $exit; Stats = $stats; Line = $r.Summary.Count; Rescued = 0; Changed = $false
+            Errors = (New-Object System.Collections.Generic.List[string]) }
+    foreach ($e in $errLines) { $f.Errors.Add($e) }
+    $r.Folders.Add($f)
+    $r.Summary.Add((Get-FolderLine $f))
     if ($exit -gt $r.WorstExit) { $r.WorstExit = $exit }
 
     # Run totals for the summary card
@@ -1652,6 +1862,27 @@ function Complete-Folder {
     $r.CopiedFiles += [long]$stats.Copied
     $r.HeldBytes   += $stats.TotalBytes
     $r.HeldFiles   += [long]$stats.Total
+
+    Show-Folder $f
+    Start-NextCopy
+}
+
+# Log line of a finished folder
+function Get-FolderLine {
+    param($f)
+    $stats = $f.Stats
+    $line = "$($f.Name) Copied=" + $stats.Copied + " Skipped=" + $stats.Skipped + " Extras=" + $stats.Extras +
+        " CopiedSize=" + (Format-Bytes $stats.CopiedBytes) + " TotalSize=" + (Format-Bytes $stats.TotalBytes)
+    if ($f.Exit -gt 3) { $line += " ERR(" + $f.Exit + ")" }
+    return $line
+}
+
+# Show a finished folder in its row
+function Show-Folder {
+    param($f)
+    $src = $f.Src
+    $exit = $f.Exit
+    $stats = $f.Stats
 
     # Row detail: what this run copied, then the size of the folder as backed up
     $fileWord = { param([long]$n) ('{0:N0}' -f $n) + $(if ($n -eq 1) { ' file' } else { ' files' }) }
@@ -1665,7 +1896,7 @@ function Complete-Folder {
     # The Robocopy code is only worth showing when something went wrong
     if ($exit -gt 3) { $line2 += "  (code $exit)" }
     $detail = $line1 + "`n" + $line2
-    $errCount = @($errLines).Count
+    $errCount = $f.Errors.Count
     $errWord = $(if ($errCount -eq 1) { '1 error' } else { "$errCount errors" })
     if ($exit -eq 0) { Set-Row $src 'In sync' 'Cyan' $detail }
     elseif ($exit -ge 16) { Set-Row $src 'Failed' 'Red' $detail }
@@ -1677,8 +1908,209 @@ function Complete-Folder {
     }
     elseif ($exit -ge 4) { Set-Row $src 'Mismatches' 'Yellow' $detail }
     else { Set-Row $src 'Copied' 'Green' $detail }
+}
 
-    Start-NextCopy
+# Full path in an error line about a file that was in use, or $null for any other error
+function Get-OpenFilePath {
+    param([string]$line)
+    if ($line -match 'ERROR (?:32|33) \(0x[0-9A-Fa-f]+\) (?:Copying File|Changed While Open) ([A-Za-z]:\\.+)$') { return $Matches[1] }
+    return $null
+}
+
+# After the last folder: look for files in use and copy them from a snapshot of their drive, when that is turned on
+function Start-OpenFiles {
+    $r = $script:run
+    if (-not $r.Cfg.OpenFiles) { Complete-Run; return }
+    if (-not $r.Helper -and -not (Test-Admin)) {
+        if (@($r.Errors | Where-Object { Get-OpenFilePath $_ }).Count -gt 0) {
+            $r.Summary.Add('Open files: skipped, copying them needs admin approval')
+        }
+        Complete-Run
+        return
+    }
+    $r.Phase = 'Open'
+    $r.Proc = $null
+    [SBNative]::StopSearch = $false
+    foreach ($f in $r.Folders) {
+        # Snapshots only exist for drives in this PC
+        $path = (Get-SourceArgs $f.Src).Path
+        if ($path -notmatch '^[A-Za-z]:' -or (New-Object System.IO.DriveInfo $path.Substring(0, 1)).DriveType -eq 'Network') { continue }
+        $r.Searches.Add(@{ Folder = $f; Task = [SBNative]::FindChangedOpen($path, (Join-Path $r.Cfg.DestRoot $f.Name)) })
+    }
+    Set-Status "Checking for open files"
+}
+
+# True when the settings leave this file out of the backup
+function Test-Excluded {
+    param($cfg, [string]$path)
+    $name = $path.Substring($path.LastIndexOf('\') + 1)
+    foreach ($x in $cfg.ExcludeFiles) { if ($name -like $x -or $path -like $x) { return $true } }
+    foreach ($x in $cfg.ExcludeDirs) {
+        $x = $x.TrimEnd('\')
+        if ($x -match '^[A-Za-z]:') { if ($path -like ($x + '\*')) { return $true } }
+        elseif ($path -like ('*\' + $x + '\*')) { return $true }
+    }
+    return ($cfg.XS -and ([System.IO.File]::GetAttributes($path) -band [System.IO.FileAttributes]::System))
+}
+
+# Files that changed while open count as errors until the snapshot copy has them, so an old copy is never reported as fine
+function Add-ChangedOpen {
+    param($f, [string[]]$paths)
+    $r = $script:run
+    foreach ($path in $paths) {
+        if (@($f.Errors | Where-Object { (Get-OpenFilePath $_) -eq $path }).Count -gt 0) { continue }
+        if (Test-Excluded $r.Cfg $path) { continue }
+        $e = "ERROR 32 (0x00000020) Changed While Open $path"
+        $f.Errors.Add($e)
+        $r.Errors.Add("$($f.Name) : $e")
+        $f.Exit = $f.Exit -bor 8
+        $f.Stats.Failed = [string]([long]$f.Stats.Failed + 1)
+        if ([long]$f.Stats.Skipped -gt 0) { $f.Stats.Skipped = [string]([long]$f.Stats.Skipped - 1) }
+        $f.Changed = $true
+    }
+}
+
+# Sort the files in use into copy jobs, per drive and per folder
+function Set-OpenJobs {
+    $r = $script:run
+    $drives = [ordered]@{}
+    foreach ($f in $r.Folders) {
+        $root = (Get-SourceArgs $f.Src).Path.TrimEnd('\') + '\'
+        $dest = Join-Path $r.Cfg.DestRoot $f.Name
+        foreach ($path in @($f.Errors | ForEach-Object { Get-OpenFilePath $_ } | Where-Object { $_ } | Select-Object -Unique)) {
+            if (-not $path.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            # One Robocopy call per folder, at most 50 names each to keep the command line short
+            $cut = $path.LastIndexOf('\')
+            $letter = $path.Substring(0, 1).ToUpper()
+            $from = $path.Substring(2, $cut - 2)
+            $to = $dest
+            if ($cut -ge $root.Length) { $to += '\' + $path.Substring($root.Length, $cut - $root.Length) }
+            if (-not $drives.Contains($letter)) { $drives[$letter] = New-Object System.Collections.Generic.List[object] }
+            $job = $drives[$letter] | Where-Object { $_.Folder -eq $f -and $_.From -eq $from -and $_.Paths.Count -lt 50 } | Select-Object -First 1
+            if (-not $job) {
+                $job = @{ Folder = $f; From = $from; To = $to; Paths = (New-Object System.Collections.Generic.List[string]) }
+                $drives[$letter].Add($job)
+            }
+            $job.Paths.Add($path)
+        }
+    }
+    $r.Drives = $drives
+    if ($drives.Count -gt 0) { Set-Status "Copying open files" }
+}
+
+# One timer tick of the open files pass: one drive at a time, one folder at a time
+function Step-OpenFiles {
+    $r = $script:run
+    if ($null -eq $r.Drives) {
+        if (@($r.Searches | Where-Object { -not $_.Task.IsCompleted }).Count -gt 0) { Update-Progress $r.Done; return }
+        foreach ($s in $r.Searches) { Add-ChangedOpen $s.Folder $s.Task.Result }
+        Set-OpenJobs
+    }
+    if ($r.Proc) {
+        if (-not $r.Proc.HasExited) { Update-Progress $r.Done; return }
+        $r.Proc = $null
+        Complete-OpenJob
+    }
+    if ($r.Jobs.Count -gt 0) {
+        $r.Job = $r.Jobs[0]
+        $r.Jobs.RemoveAt(0)
+        $names = @($r.Job.Paths | ForEach-Object { $_.Substring($_.LastIndexOf('\') + 1) })
+        # Named files only, without /MIR, so nothing else in the backup folder is touched
+        $r.Proc = Start-Robo (@(($r.Snap.Link + $r.Job.From), $r.Job.To) + $names +
+            @('/IS', '/IT', '/R:0', '/W:0', '/BYTES', '/NP', '/NJH', ('/UNILOG:"' + $r.OutFile + '"')))
+        return
+    }
+    # Answer from the admin helper, which makes the snapshot while the window stays responsive
+    if ($r.Helper -and $r.Helper.Reply) {
+        $h = $r.Helper
+        if (-not $h.Reply.IsCompleted) { Update-Progress $r.Done; return }
+        $answer = [string]$h.Reply.Result
+        $h.Reply = $null
+        if (-not $answer) { throw 'the admin helper closed' }
+        if ($answer.StartsWith('ok ')) {
+            $r.Snap = @{ Link = $answer.Substring(3) }
+            $r.Jobs = $r.NextJobs
+        } else {
+            $r.Summary.Add("Open files: no snapshot of $($h.Letter): could be made, " + $answer.Substring(3))
+        }
+        return
+    }
+    Close-RunSnapshot $r
+    if ($r.Drives.Count -eq 0) { $r.Phase = 'Done'; return }
+    if ($r.Helper -and -not $r.Helper.Writer) {
+        # It can still be starting when the copy took no time
+        $h = $r.Helper
+        if (-not $h.Joined.IsCompleted) {
+            if ($h.Proc.HasExited) { throw 'the admin helper did not start' }
+            Update-Progress $r.Done
+            return
+        }
+        $h.Reader = New-Object System.IO.StreamReader $h.Pipe
+        $h.Writer = New-Object System.IO.StreamWriter $h.Pipe
+        $h.Writer.AutoFlush = $true
+    }
+    $letter = @($r.Drives.Keys)[0]
+    $jobs = $r.Drives[$letter]
+    $r.Drives.Remove($letter)
+    if ($r.Helper) {
+        $r.Helper.Letter = $letter
+        $r.NextJobs = $jobs
+        $r.Helper.Writer.WriteLine("open $letter")
+        $r.Helper.Reply = $r.Helper.Reader.ReadLineAsync()
+        return
+    }
+    try {
+        $r.Snap = Open-Snapshot $letter
+        $r.Jobs = $jobs
+    } catch {
+        $r.Summary.Add("Open files: no snapshot of $($letter): could be made, " + $_.Exception.Message)
+    }
+}
+
+# A folder of open files finished: take the files that made it off the error list
+function Complete-OpenJob {
+    $r = $script:run
+    $job = $r.Job
+    $f = $job.Folder
+    $out = Read-RoboOutput
+    $stats = Get-RoboStats -robocopyText ($out -join "`n")
+    $failed = @($out | Where-Object { $_ -match 'ERROR \d+ \(0x' })
+    $good = @($job.Paths | Where-Object {
+        $name = $_.Substring($_.LastIndexOf('\'))
+        -not ($failed | Where-Object { $_.TrimEnd().EndsWith($name, [System.StringComparison]::OrdinalIgnoreCase) })
+    })
+    # Robocopy has to confirm every one of them, otherwise they all stay listed as errors
+    if ($good.Count -eq 0 -or [long]$stats.Copied -lt $good.Count) { return }
+    foreach ($path in $good) {
+        foreach ($e in @($f.Errors | Where-Object { (Get-OpenFilePath $_) -eq $path })) {
+            [void]$f.Errors.Remove($e)
+            [void]$r.Errors.Remove("$($f.Name) : $e")
+        }
+    }
+    $f.Rescued += $good.Count
+    $f.Stats.Copied = [string]([long]$f.Stats.Copied + $good.Count)
+    $f.Stats.CopiedBytes += $stats.CopiedBytes
+    $r.CopiedFiles += $good.Count
+    $r.CopiedBytes += $stats.CopiedBytes
+}
+
+# Open files pass over: correct the result of every folder it helped, then finish the run
+function Complete-OpenFiles {
+    $r = $script:run
+    $rescued = 0
+    $r.WorstExit = 0
+    foreach ($f in $r.Folders) {
+        if ($f.Rescued -gt 0 -or $f.Changed) {
+            $rescued += $f.Rescued
+            # 8 means files failed. It is dropped only when every one of them has been copied after all
+            if ($f.Errors.Count -eq 0 -and $f.Rescued -ge [long]$f.Stats.Failed -and $f.Exit -lt 16) { $f.Exit = ($f.Exit -band 7) -bor 1 }
+            $r.Summary[$f.Line] = Get-FolderLine $f
+            Show-Folder $f
+        }
+        if ($f.Exit -gt $r.WorstExit) { $r.WorstExit = $f.Exit }
+    }
+    if ($rescued -gt 0) { $r.Summary.Add("Open files: $rescued copied from a snapshot") }
+    Complete-Run
 }
 
 # All folders done: write the log and show the outcome
@@ -1739,6 +2171,18 @@ function Complete-Run {
 function Step-Run {
     $r = $script:run
     if (-not $r) { return }
+    if ($r.Phase -eq 'Open') {
+        try {
+            Step-OpenFiles
+        } catch {
+            # The normal copy is done, so a problem here only leaves the files in use on the error list
+            $r.Summary.Add("Open files: stopped, " + $_.Exception.Message)
+            Close-RunSnapshot $r
+            $r.Phase = 'Done'
+        }
+        if ($r.Phase -eq 'Done') { Complete-OpenFiles }
+        return
+    }
     $p = $r.Proc
     $src = $r.Cfg.Sources[$r.Index]
 
@@ -1890,8 +2334,29 @@ function Start-Backup {
         Samples   = (New-Object System.Collections.Queue)
         Summary   = (New-Object System.Collections.Generic.List[string])
         Errors    = (New-Object System.Collections.Generic.List[string])
+        Folders   = (New-Object System.Collections.Generic.List[object])
+        Searches  = (New-Object System.Collections.Generic.List[object])
+        Drives    = $null
+        Jobs      = (New-Object System.Collections.Generic.List[object])
+        Job       = $null
+        Snap      = $null
+        Helper    = $null
+        NextJobs  = $null
     }
+    try { Clear-OldSnapshots } catch {}
     Set-Running $true
+    # Copying open files needs admin rights. A scheduled run already has them, a run started by hand asks for them here
+    if ($cfg.OpenFiles -and -not $script:autoMode -and -not (Test-Admin)) {
+        Set-Status "Waiting for admin approval"
+        $helper = Start-SnapshotHelper
+        if (-not $script:run) {
+            # Cancelled while the prompt was open
+            if ($helper) { $helper.Pipe.Dispose() }
+            return
+        }
+        $script:run.Helper = $helper
+        $script:run.Watch.Restart()
+    }
     $ui.PctText.Text = 'Scanning'
     $ui.Bar.Foreground = $colors.Blue
     try {
@@ -2081,12 +2546,19 @@ $settingsXaml = @'
             <Setter Property="VerticalAlignment" Value="Center"/>
             <Setter Property="Margin" Value="8,1,0,0"/>
         </Style>
+        <Style x:Key="ValueBox" TargetType="Border">
+            <Setter Property="Background" Value="#3B82F6"/>
+            <Setter Property="CornerRadius" Value="5"/>
+            <Setter Property="Width" Value="44"/>
+            <Setter Property="Height" Value="24"/>
+            <Setter Property="HorizontalAlignment" Value="Right"/>
+        </Style>
         <Style x:Key="Value" TargetType="TextBlock">
-            <Setter Property="Foreground" Value="#F2F3F5"/>
+            <Setter Property="Foreground" Value="White"/>
             <Setter Property="FontSize" Value="14"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="VerticalAlignment" Value="Center"/>
-            <Setter Property="HorizontalAlignment" Value="Right"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/>
         </Style>
     </Window.Resources>
     <Grid Margin="26,10,26,20">
@@ -2104,7 +2576,7 @@ $settingsXaml = @'
                     </Grid.RowDefinitions>
                     <StackPanel Grid.Row="0">
                         <TextBlock Style="{StaticResource H}" Margin="0,0,0,3" Text="Backup destination"/>
-                        <TextBlock Style="{StaticResource Hint}" Text="The drive or folder that receives the backup. Each folder below gets its own subfolder there."/>
+                        <TextBlock Style="{StaticResource Hint}" Text="The drive, folder or network location where your backup is saved, for example E:\ or \\server\share."/>
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
@@ -2114,7 +2586,7 @@ $settingsXaml = @'
                             <Button Grid.Column="1" x:Name="DestBrowse" Style="{StaticResource BtnSmall}" Content="Choose folder" Margin="8,0,0,0"/>
                         </Grid>
                         <TextBlock Style="{StaticResource H}" Text="Folders to back up"/>
-                        <TextBlock Style="{StaticResource Hint}" Text="The backup is an exact copy of these folders. Files you delete here are also removed from the backup at the next run."/>
+                        <TextBlock Style="{StaticResource Hint}" Text="The backup is an exact copy of these folders. Files you delete from them are removed from the backup on the next run."/>
                     </StackPanel>
                     <ListBox Grid.Row="1" x:Name="SourcesList"/>
                     <StackPanel Grid.Row="2">
@@ -2123,7 +2595,7 @@ $settingsXaml = @'
                             <Button x:Name="SourceRemove" Style="{StaticResource BtnSmall}" Content="Remove selected" Margin="8,0,0,0"/>
                         </StackPanel>
                         <TextBlock Style="{StaticResource H}" Text="Log file"/>
-                        <TextBlock Style="{StaticResource Hint}" Text="A summary of every backup is added here."/>
+                        <TextBlock Style="{StaticResource Hint}" Text="Backup summaries are added to this file."/>
                         <TextBox x:Name="LogBox"/>
                     </StackPanel>
                 </Grid>
@@ -2131,7 +2603,7 @@ $settingsXaml = @'
             <TabItem Header="Schedule">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Margin="0,18,0,0">
                     <StackPanel Margin="0,0,12,0">
-                        <TextBlock Style="{StaticResource Hint}" Text="Scheduled backups run quietly in the background. If the backup drive is not connected, that run is skipped. You are only notified when something goes wrong."/>
+                        <TextBlock Style="{StaticResource Hint}" Text="Scheduled backups run in the background and only notify you if something goes wrong. If the backup drive is not connected, the run is skipped without a notification."/>
                         <ComboBox x:Name="SchedBox" Width="240" HorizontalAlignment="Left">
                             <ComboBoxItem Tag="Manual" Content="On Demand"/>
                             <ComboBoxItem Tag="Hourly" Content="Every hour"/>
@@ -2162,7 +2634,7 @@ $settingsXaml = @'
                                 <CheckBox x:Name="SignedOutCheck" Content="Also run when nobody is signed in" Margin="0" VerticalAlignment="Center"/>
                                 <Button x:Name="PasswordButton" Style="{StaticResource BtnSmall}" Content="Update password" Margin="14,0,0,0"/>
                             </StackPanel>
-                            <TextBlock x:Name="SignedOutHint" Style="{StaticResource Hint}" Margin="0,6,0,0" Text="Windows asks for admin approval and your Windows password when you save. Failure notifications cannot appear while nobody is signed in, so check Last backup in the main window. If your password changes, use Update password here."/>
+                            <TextBlock x:Name="SignedOutHint" Style="{StaticResource Hint}" Margin="0,6,0,0" Text="Saving asks for admin approval and your Windows password. You will not be notified of problems while signed out. Open Evencopy to see if the last backup worked. If your password changes, click Update password."/>
                         </StackPanel>
                     </StackPanel>
                 </ScrollViewer>
@@ -2178,7 +2650,7 @@ $settingsXaml = @'
                     </Grid.RowDefinitions>
                     <StackPanel Grid.Row="0">
                         <TextBlock Style="{StaticResource H}" Margin="0,0,0,3" Text="Excluded folders"/>
-                        <TextBlock Style="{StaticResource Hint}" Text="These folders are not backed up. Choose a folder to skip just that one, or type a name like Temp to skip every folder called Temp."/>
+                        <TextBlock Style="{StaticResource Hint}" Text="Choose specific folders, or enter a name to exclude all folders that match it. For example, cache excludes only folders named &quot;cache&quot;, and *cache* excludes any folder with &quot;cache&quot; in its name, like &quot;GPUCache&quot;."/>
                     </StackPanel>
                     <ListBox Grid.Row="1" x:Name="ExDirsList"/>
                     <StackPanel Grid.Row="2">
@@ -2195,7 +2667,7 @@ $settingsXaml = @'
                             <Button Grid.Column="3" x:Name="ExDirRemove" Style="{StaticResource BtnSmall}" Content="Remove selected" Margin="8,0,0,0"/>
                         </Grid>
                         <TextBlock Style="{StaticResource H}" Text="Excluded files"/>
-                        <TextBlock Style="{StaticResource Hint}" Text="These files are not backed up. Type a file name, or *.tmp to skip every file ending in .tmp."/>
+                        <TextBlock Style="{StaticResource Hint}" Text="Enter a name to exclude all files that match it. For example, notes.txt excludes only files named &quot;notes.txt&quot;, notes* excludes any file starting with &quot;notes&quot;, and *.tmp excludes any file ending in &quot;.tmp&quot;."/>
                     </StackPanel>
                     <ListBox Grid.Row="3" x:Name="ExFilesList"/>
                     <StackPanel Grid.Row="4">
@@ -2217,31 +2689,33 @@ $settingsXaml = @'
                     <StackPanel Margin="0,0,12,0">
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,9">
                             <CheckBox x:Name="IniCheck" Content="Keep custom folder icons (desktop.ini)" Margin="0"/>
-                            <ContentControl Style="{StaticResource Info}" Tag="On: folders with a custom icon or name keep it on the backup.&#10;&#10;Off: those folders can look like plain folders on the backup. Your files are not affected.&#10;&#10;Recommended: on."/>
+                            <ContentControl Style="{StaticResource Info}" Tag="On: folders keep their custom icons in the backup.&#10;&#10;Off: folders have their default look in the backup.&#10;&#10;Default: on."/>
                         </StackPanel>
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,9">
                             <CheckBox x:Name="SystemCheck" Content="Skip system files" Margin="0"/>
-                            <ContentControl Style="{StaticResource Info}" Tag="On: leaves out files that Windows marks as system files. They belong to this PC and are no use on another one.&#10;&#10;Off: tries to copy them too. Many are in use by Windows, so expect more errors.&#10;&#10;Recommended: on."/>
+                            <ContentControl Style="{StaticResource Info}" Tag="On: Windows system files are not backed up. They are only useful on this PC.&#10;&#10;Off: system files are backed up too. Expect more errors, because Windows keeps many of them in use. Enabling &quot;Copy open files&quot; is recommended.&#10;&#10;Default: on."/>
                         </StackPanel>
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,9">
                             <CheckBox x:Name="JunctionCheck" Content="Skip junctions and symbolic links" Margin="0"/>
-                            <ContentControl Style="{StaticResource Info}" Tag="Junctions and symbolic links look like folders or files but only point to another place.&#10;&#10;On: they are not followed, so the same files are not copied twice and the backup cannot go in circles.&#10;&#10;Off: the backup follows them and copies what they point to.&#10;&#10;Recommended: on. If you need something behind a link, add its real folder under Backup."/>
+                            <ContentControl Style="{StaticResource Info}" Tag="These are links that look like real folders or files but point to another place.&#10;&#10;On: links are skipped, so the same files are not copied twice.&#10;&#10;Off: whatever the links point to is copied too, which can make the backup much bigger.&#10;&#10;Default: on. To back up what a link points to, add its real folder on the Backup tab."/>
                         </StackPanel>
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,9">
                             <CheckBox x:Name="FatCheck" Content="Allow 2-second timestamp differences (recommended for external drives)" Margin="0"/>
-                            <ContentControl Style="{StaticResource Info}" Tag="Some external drives and network storage save file times less precisely than Windows does.&#10;&#10;On: a file whose time is off by 2 seconds or less counts as unchanged.&#10;&#10;Off: times must match exactly. On those drives, unchanged files may be copied again every time.&#10;&#10;Recommended: on."/>
+                            <ContentControl Style="{StaticResource Info}" Tag="Some external drives and network locations do not save file times exactly.&#10;&#10;On: a time difference of up to 2 seconds is ignored.&#10;&#10;Off: times must match exactly, so unchanged files may be copied again on every run.&#10;&#10;Default: on."/>
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,9">
+                            <CheckBox x:Name="OpenCheck" Content="Copy open files (needs admin approval)" Margin="0"/>
+                            <ContentControl Style="{StaticResource Info}" Tag="Some programs lock their files while they are open.&#10;&#10;On: those files are copied too. Windows asks for admin approval when you save a schedule and when you start a backup yourself.&#10;&#10;Off: files in use are skipped and listed under View errors.&#10;&#10;Default: off. Turn it on if a program you back up is always open."/>
                         </StackPanel>
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,9">
                             <CheckBox x:Name="RestartCheck" Content="Restartable mode (slower, only for unreliable network links)" Margin="0"/>
-                            <ContentControl Style="{StaticResource Info}" Tag="On: if copying a large file is interrupted, it can continue from where it stopped. Copying is slower.&#10;&#10;Off: an interrupted file is copied again from the start.&#10;&#10;Recommended: off. Turn it on only for large files over a network that keeps dropping."/>
+                            <ContentControl Style="{StaticResource Info}" Tag="On: if copying a file is interrupted, it continues from where it stopped. Copying is slower.&#10;&#10;Off: an interrupted file is copied again from the start.&#10;&#10;Default: off. Turn it on only if you back up large files over an unreliable network."/>
                         </StackPanel>
                         <Grid Margin="0,8,0,0">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="44"/>
+                                <ColumnDefinition Width="60"/>
                             </Grid.ColumnDefinitions>
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="34"/>
@@ -2252,32 +2726,26 @@ $settingsXaml = @'
                             <StackPanel Grid.Row="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,18,0">
                                 <TextBlock Style="{StaticResource Label}" Text="Copy threads"/>
                                 <TextBlock Style="{StaticResource Dim}" Text="default 16"/>
-                                <ContentControl Style="{StaticResource Info}" Tag="How many files are copied at the same time.&#10;&#10;Higher helps most with lots of small files. It makes little difference for a few large ones.&#10;&#10;Recommended: 16. Try 4 to 8 if the PC feels slow during a backup, or if the backup drive is an older hard disk."/>
+                                <ContentControl Style="{StaticResource Info}" Tag="How many files are copied at the same time. Higher is faster when you have a lot of small files.&#10;&#10;Default: 16. Try 4 to 8 if your PC feels slow during a backup or the backup drive is an older hard disk."/>
                             </StackPanel>
-                            <TextBlock Grid.Row="0" Grid.Column="1" Style="{StaticResource Dim}" Text="1" Margin="0,0,8,0"/>
-                            <Slider Grid.Row="0" Grid.Column="2" x:Name="ThreadsSlider" Minimum="1" Maximum="128" TickFrequency="1" IsSnapToTickEnabled="True" SmallChange="1" LargeChange="8" VerticalAlignment="Center"/>
-                            <TextBlock Grid.Row="0" Grid.Column="3" Style="{StaticResource Dim}" Text="128" Margin="8,0,0,0"/>
-                            <TextBlock Grid.Row="0" Grid.Column="4" Style="{StaticResource Value}" Text="{Binding Value, ElementName=ThreadsSlider, StringFormat={}{0:0}}"/>
+                            <Slider Grid.Row="0" Grid.Column="1" x:Name="ThreadsSlider" Minimum="1" Maximum="128" TickFrequency="1" IsSnapToTickEnabled="True" SmallChange="1" LargeChange="8" VerticalAlignment="Center"/>
+                            <Border Grid.Row="0" Grid.Column="2" Style="{StaticResource ValueBox}"><TextBlock Style="{StaticResource Value}" Text="{Binding Value, ElementName=ThreadsSlider, StringFormat={}{0:0}}"/></Border>
 
                             <StackPanel Grid.Row="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,18,0">
                                 <TextBlock Style="{StaticResource Label}" Text="Retries on a failed file"/>
                                 <TextBlock Style="{StaticResource Dim}" Text="default 1"/>
-                                <ContentControl Style="{StaticResource Info}" Tag="How many times to try again when a file cannot be copied, usually because another program has it open.&#10;&#10;0 skips the file straight away and lists it under View errors.&#10;&#10;Recommended: 1. Higher numbers make the backup slower when many files are in use."/>
+                                <ContentControl Style="{StaticResource Info}" Tag="How many times to try again when a file cannot be copied, usually because a program has it open. 0 means no retry.&#10;&#10;Default: 1. Higher numbers slow down the backup when many files are in use."/>
                             </StackPanel>
-                            <TextBlock Grid.Row="1" Grid.Column="1" Style="{StaticResource Dim}" Text="0" Margin="0,0,8,0"/>
-                            <Slider Grid.Row="1" Grid.Column="2" x:Name="RetriesSlider" Minimum="0" Maximum="10" TickFrequency="1" IsSnapToTickEnabled="True" TickPlacement="BottomRight" SmallChange="1" LargeChange="1" VerticalAlignment="Center"/>
-                            <TextBlock Grid.Row="1" Grid.Column="3" Style="{StaticResource Dim}" Text="10" Margin="8,0,0,0"/>
-                            <TextBlock Grid.Row="1" Grid.Column="4" Style="{StaticResource Value}" Text="{Binding Value, ElementName=RetriesSlider, StringFormat={}{0:0}}"/>
+                            <Slider Grid.Row="1" Grid.Column="1" x:Name="RetriesSlider" Minimum="0" Maximum="10" TickFrequency="1" IsSnapToTickEnabled="True" TickPlacement="BottomRight" SmallChange="1" LargeChange="1" VerticalAlignment="Center"/>
+                            <Border Grid.Row="1" Grid.Column="2" Style="{StaticResource ValueBox}"><TextBlock Style="{StaticResource Value}" Text="{Binding Value, ElementName=RetriesSlider, StringFormat={}{0:0}}"/></Border>
 
                             <StackPanel Grid.Row="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,18,0">
                                 <TextBlock Style="{StaticResource Label}" Text="Seconds between retries"/>
                                 <TextBlock Style="{StaticResource Dim}" Text="default 5"/>
-                                <ContentControl Style="{StaticResource Info}" Tag="How long to wait before trying a failed file again.&#10;&#10;For example, 1 retry with 5 seconds adds up to 5 seconds for each file that is in use.&#10;&#10;Recommended: 5."/>
+                                <ContentControl Style="{StaticResource Info}" Tag="How long to wait before trying a failed file again. For example, 1 retry with a 5 second wait adds about 5 seconds for each file in use.&#10;&#10;Default: 5."/>
                             </StackPanel>
-                            <TextBlock Grid.Row="2" Grid.Column="1" Style="{StaticResource Dim}" Text="0" Margin="0,0,8,0"/>
-                            <Slider Grid.Row="2" Grid.Column="2" x:Name="WaitSlider" Minimum="0" Maximum="60" TickFrequency="1" IsSnapToTickEnabled="True" SmallChange="1" LargeChange="5" VerticalAlignment="Center"/>
-                            <TextBlock Grid.Row="2" Grid.Column="3" Style="{StaticResource Dim}" Text="60" Margin="8,0,0,0"/>
-                            <TextBlock Grid.Row="2" Grid.Column="4" Style="{StaticResource Value}" Text="{Binding Value, ElementName=WaitSlider, StringFormat={}{0:0}}"/>
+                            <Slider Grid.Row="2" Grid.Column="1" x:Name="WaitSlider" Minimum="0" Maximum="60" TickFrequency="1" IsSnapToTickEnabled="True" SmallChange="1" LargeChange="5" VerticalAlignment="Center"/>
+                            <Border Grid.Row="2" Grid.Column="2" Style="{StaticResource ValueBox}"><TextBlock Style="{StaticResource Value}" Text="{Binding Value, ElementName=WaitSlider, StringFormat={}{0:0}}"/></Border>
                         </Grid>
                     </StackPanel>
                 </ScrollViewer>
@@ -2353,6 +2821,18 @@ function Add-ListValue {
     [void]$listBox.Items.Add($value)
 }
 
+# Add what was typed to an exclusion list, refusing a * on its own because it matches everything
+function Add-Exclusion {
+    param($listBox, $box)
+    if ($box.Text.Trim().Trim('"') -match '^\*+(\.\*+)?$') {
+        $script:st.ErrorText.Text = 'That would exclude everything.'
+        return
+    }
+    $script:st.ErrorText.Text = ''
+    Add-ListValue $listBox $box.Text
+    $box.Text = ''
+}
+
 # Remove the selected entries from a settings list
 function Remove-ListSelection {
     param($listBox)
@@ -2402,6 +2882,7 @@ function Read-ScheduleFields {
         Time      = '{0:00}:{1:00}' -f $hour, [int]$s.MinuteBox.SelectedItem.Tag
         Day       = [string]$s.DayBox.SelectedItem.Tag
         SignedOut = ($frequency -ne 'Manual' -and [bool]$s.SignedOutCheck.IsChecked)
+        Admin     = [bool]$s.OpenCheck.IsChecked
     }
 }
 
@@ -2411,7 +2892,7 @@ function New-SettingsWindow {
     $st = @{ Window = $win }
     foreach ($n in 'DestBox', 'DestBrowse', 'SourcesList', 'SourceAdd', 'SourceRemove', 'ExDirsList', 'ExDirBox', 'ExDirAdd',
                    'ExDirBrowse', 'ExDirRemove', 'ExFilesList', 'ExFileBox', 'ExFileAdd', 'ExFileRemove',
-                   'IniCheck', 'SystemCheck', 'JunctionCheck', 'FatCheck', 'RestartCheck', 'ThreadsSlider', 'RetriesSlider',
+                   'IniCheck', 'SystemCheck', 'JunctionCheck', 'FatCheck', 'RestartCheck', 'OpenCheck', 'ThreadsSlider', 'RetriesSlider',
                    'WaitSlider', 'LogBox', 'ErrorText', 'SettingsCancel', 'SettingsSave', 'SchedBox', 'DayBox',
                    'DayPart', 'WhenPart', 'HourBox', 'MinuteBox', 'AmPmBox', 'SignedOutPart', 'SignedOutCheck',
                    'SignedOutHint', 'PasswordButton', 'Tabs', 'AboutVersion', 'OnemastLink', 'SiteLink', 'GitHubLink', 'LicenseLink') {
@@ -2438,6 +2919,7 @@ function New-SettingsWindow {
     $st.JunctionCheck.IsChecked = $cfg.XJ
     $st.FatCheck.IsChecked = $cfg.FatTime
     $st.RestartCheck.IsChecked = $cfg.Restartable
+    $st.OpenCheck.IsChecked = $cfg.OpenFiles
     $st.ThreadsSlider.Value = [math]::Max(1, [math]::Min(128, $cfg.Threads))
     $st.RetriesSlider.Value = [math]::Max(0, [math]::Min(10, $cfg.Retries))
     $st.WaitSlider.Value = [math]::Max(0, [math]::Min(60, $cfg.Wait))
@@ -2515,26 +2997,20 @@ function New-SettingsWindow {
             if ($picked) { Add-ListValue $script:st.ExDirsList $picked }
         } catch { $script:st.ErrorText.Text = $_.Exception.Message }
     })
-    $st.ExDirAdd.Add_Click({
-        Add-ListValue $script:st.ExDirsList $script:st.ExDirBox.Text
-        $script:st.ExDirBox.Text = ''
-    })
+    $st.ExDirAdd.Add_Click({ Add-Exclusion $script:st.ExDirsList $script:st.ExDirBox })
     $st.ExDirRemove.Add_Click({ Remove-ListSelection $script:st.ExDirsList })
 
-    $st.ExFileAdd.Add_Click({
-        Add-ListValue $script:st.ExFilesList $script:st.ExFileBox.Text
-        $script:st.ExFileBox.Text = ''
-    })
+    $st.ExFileAdd.Add_Click({ Add-Exclusion $script:st.ExFilesList $script:st.ExFileBox })
     $st.ExFileRemove.Add_Click({ Remove-ListSelection $script:st.ExFilesList })
 
     # Enter in an add box adds the entry
     $st.ExDirBox.Add_KeyDown({
         param($sender, $e)
-        if ($e.Key -eq 'Return') { Add-ListValue $script:st.ExDirsList $sender.Text; $sender.Text = '' }
+        if ($e.Key -eq 'Return') { Add-Exclusion $script:st.ExDirsList $sender }
     })
     $st.ExFileBox.Add_KeyDown({
         param($sender, $e)
-        if ($e.Key -eq 'Return') { Add-ListValue $script:st.ExFilesList $sender.Text; $sender.Text = '' }
+        if ($e.Key -eq 'Return') { Add-Exclusion $script:st.ExFilesList $sender }
     })
 
     # About tab
@@ -2570,16 +3046,19 @@ function New-SettingsWindow {
                 XJ           = [bool]$s.JunctionCheck.IsChecked
                 XS           = [bool]$s.SystemCheck.IsChecked
                 DesktopIni   = [bool]$s.IniCheck.IsChecked
+                OpenFiles    = [bool]$s.OpenCheck.IsChecked
             }
 
             $newCfg.Schedule = Read-ScheduleFields
-            if ($newCfg.Schedule.SignedOut) {
-                # Mapped drive letters belong to a signed-in session, so these would silently be missing
+            $asAdmin = ($newCfg.Schedule.Admin -and $newCfg.Schedule.Frequency -ne 'Manual')
+            if ($newCfg.Schedule.SignedOut -or $asAdmin) {
+                # Mapped drive letters belong to the normal signed-in session, so these would silently be missing
                 foreach ($path in (@($dest) + $newCfg.Sources)) {
                     if ($path -notmatch '^[A-Za-z]:') { continue }
                     if ((New-Object System.IO.DriveInfo $path.Substring(0, 1)).DriveType -eq 'Network') {
                         $s.Tabs.SelectedIndex = 0
-                        throw "$path is on a mapped network drive, which is not there when nobody is signed in. Use its \\server\share path instead."
+                        $when = $(if ($newCfg.Schedule.SignedOut) { 'when nobody is signed in' } else { 'for a backup with admin rights (Copy open files)' })
+                        throw "$path is on a mapped network drive, which is not there $when. Use its \\server\share path instead."
                     }
                 }
             }
@@ -2606,9 +3085,11 @@ function New-SettingsWindow {
                     # The Windows task is unchanged, so keep the saved schedule in step with it
                     $why = $_.Exception.Message
                     $newCfg.Schedule = $oldCfg.Schedule
+                    $what = $(if ($newCfg.OpenFiles -ne $oldCfg.OpenFiles) { 'the schedule and Copy open files were' } else { 'the schedule was' })
+                    $newCfg.OpenFiles = $oldCfg.OpenFiles
                     Save-Config $newCfg
                     $s.Tabs.SelectedIndex = 1
-                    throw ("Everything else was saved, but the schedule was not changed: " + $why)
+                    throw ("Everything else was saved, but $what not changed: " + $why)
                 } finally {
                     $script:scheduleBusy = $false
                     $s.Window.IsEnabled = $true
@@ -2641,7 +3122,8 @@ $ui.DestBox.Add_DropDownOpened({
 $ui.DestBox.Add_SelectionChanged({
     if ($script:destLoading -or $script:run) { return }
     $picked = $ui.DestBox.SelectedItem
-    if (-not $picked) { return }
+    # Only drives carry a letter. A network location in the list is already the one in use
+    if (-not $picked -or -not $picked.Tag) { return }
     try {
         $letter = [string]$picked.Tag
         if (-not (Get-DriveId $letter)) {
@@ -2790,7 +3272,8 @@ function Show-Notice {
             [System.Windows.Forms.Application]::DoEvents()
             Start-Sleep -Milliseconds 100
         }
-        if ($script:noticeClicked -and $script:exePath) { Start-Process -FilePath $script:exePath }
+        # Through Explorer, so the window does not inherit the admin rights of a scheduled run
+        if ($script:noticeClicked -and $script:exePath) { Start-Process explorer.exe -ArgumentList ('"' + $script:exePath + '"') }
     } finally {
         $tray.Visible = $false
         $tray.Dispose()
@@ -2818,6 +3301,10 @@ function Invoke-AutoRun {
 
 # The window is skipped by scheduled runs, and when a test harness loads the script
 if ($env:EVENCOPY_NOUI) { }
-elseif ($script:helperMode) { [System.Environment]::Exit([int](@(Invoke-ScheduleHelper $script:startArgs)[-1])) }
+elseif ($script:helperMode) {
+    if ($script:startArgs[0] -eq '/snapshot') { $helperExit = @(Invoke-SnapshotHelper $script:startArgs)[-1] }
+    else { $helperExit = @(Invoke-ScheduleHelper $script:startArgs)[-1] }
+    [System.Environment]::Exit([int]$helperExit)
+}
 elseif ($script:autoMode) { Invoke-AutoRun }
 else { [void]$window.ShowDialog() }

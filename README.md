@@ -16,6 +16,7 @@ Under the hood it is a PowerShell/WPF front end over Robocopy, built for one job
 - Settings window with folder pickers, no file editing needed
 - Scheduling: On Demand, hourly, daily or weekly, set up for you in Windows Task Scheduler, and it can run while nobody is signed in
 - Scheduled runs are silent, skip quietly when the backup drive is not connected, and notify you only when something goes wrong
+- Optional copying of files that are in use, from a Windows drive snapshot (some programs lock their files while they are open)
 - Cancel at any time; the next run picks up where it left off
 - Readable log with a summary of every run and a list of any failed files
 - Lock file that prevents two backups to the same destination from overlapping
@@ -36,7 +37,7 @@ Each folder is mirrored into its own subfolder of the destination, named after t
 | Backup | The destination, the folders to back up, and where the log file is written |
 | Schedule | On Demand, every hour, every day or every week, the time, and whether to run when nobody is signed in |
 | Exclusions | Folders to skip, by location or by name wherever they appear, and file names or patterns such as `*.tmp` |
-| Options | Folder icons, system files, junctions, timestamps, restartable mode, copy threads and retries. Hover over the info icons for details |
+| Options | Folder icons, system files, junctions, timestamps, restartable mode, copying open files, copy threads and retries. Hover over the info icons for details |
 | About | Version, features and links |
 
 The destination has to be on a different drive than Windows. A folder on that drive (`D:\Backups`) or a network path (`\\server\share`) can be entered under Backup.
@@ -60,7 +61,7 @@ Choosing a schedule creates a task in Windows Task Scheduler (under `\Evencopy\`
 - **It is always an exact copy.** Files removed from the source are removed from the backup on the next run. It protects against a dead drive, not against deleting something by mistake. Do not point it at a drive that holds anything else in the same folders.
 - **Not a versioned backup.** There is one copy, kept in sync. There is no history to go back to.
 - **Backing up a whole drive works.** Add the drive itself (`D:\`) under folders to back up and it is stored in a subfolder named after its letter, for example `J:\D`. The Recycle Bin and System Volume Information are always skipped.
-- **Files in use.** Apps that are open can lock a few of their files. Those are listed after the run and picked up next time. Running the backup with apps closed avoids it.
+- **Files in use.** Apps that are open can lock a few of their files. Those are listed after the run and picked up next time. Running the backup with apps closed avoids it. If an app is never closed, turn on **Copy open files** under Options: after the normal copy, the files that were in use are copied from a temporary snapshot of the drive. Windows asks for admin approval when you save a schedule and when you start a backup yourself, scheduled backups run with admin rights, and it works on local drives only. The copy is the file as it was at that moment, so keep using the app's own backup as well.
 - **Antivirus warnings.** The exe is not code signed and is built with ps2exe, so a few antivirus engines may flag it by mistake, and Windows SmartScreen may warn on first run (More info, then Run anyway). Microsoft Defender and most major engines report it clean: see the [VirusTotal scan of 1.0.0](https://www.virustotal.com/gui/file/4781b0469eb13321020e7ed8525e26d2924b7df3844b95ed6f3f64c72fec51d5). The full source is in this repo if you want to check it or build the exe yourself.
 
 ## Building the exe
@@ -68,7 +69,7 @@ Choosing a schedule creates a task in Windows Task Scheduler (under `\Evencopy\`
 The exe is built from `Source\Evencopy.ps1` with [ps2exe](https://github.com/MScholtes/PS2EXE). `Source\Compile Evencopy exe.bat` does it in one step (requires the ps2exe module):
 
 ```powershell
-Invoke-ps2exe -inputFile Evencopy.ps1 -outputFile Evencopy.exe -iconFile icon.ico -title 'Evencopy' -product 'Evencopy' -version '1.0.0.0' -noConsole -STA -DPIAware -noOutput
+Invoke-ps2exe -inputFile Evencopy.ps1 -outputFile Evencopy.exe -iconFile icon.ico -title 'Evencopy' -product 'Evencopy' -version '1.0.1.0' -noConsole -STA -DPIAware -noOutput
 ```
 
 ## Changelog
