@@ -42,7 +42,7 @@ Each folder is mirrored into its own subfolder of the destination, named after t
 
 The destination has to be on a different drive than Windows. A folder on that drive (`D:\Backups`) or a network path (`\\server\share`) can be entered under Backup.
 
-Settings are stored in `config.ini` next to the exe. Keep a separate copy of the app in its own folder for each backup job (for example one for media and one for your profile); each copy has its own settings and its own schedule.
+Settings are stored in `config.ini` next to the exe. You can keep a separate copy of the app in its own folder for each backup job (for example one for media and one for your profile). Each copy has its own settings and its own schedule.
 
 `%USERPROFILE%` can be used in any path.
 
