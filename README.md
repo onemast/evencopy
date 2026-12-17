@@ -17,7 +17,7 @@ Under the hood it is a PowerShell/WPF front end over Robocopy, built for one job
 - Scheduling: On Demand, hourly, daily or weekly, set up for you in Windows Task Scheduler, and it can run while nobody is signed in
 - Scheduled runs are silent, skip quietly when the backup drive is not connected, and notify you only when something goes wrong
 - Optional copying of files that are open in other programs, using a Windows drive snapshot
-- Cancel at any time; the next run picks up where it left off
+- Cancel at any time - the next run picks up where it left off
 - Readable log with a summary of every run and a list of any failed files
 - Lock file that prevents two backups to the same destination from overlapping
 
