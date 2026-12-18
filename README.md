@@ -67,7 +67,7 @@ Choosing a schedule creates a task in Windows Task Scheduler (under `\Evencopy\`
 The exe is built from `Source\Evencopy.ps1` with [ps2exe](https://github.com/MScholtes/PS2EXE). `Source\Compile Evencopy exe.bat` does it in one step (requires the ps2exe module):
 
 ```powershell
-Invoke-ps2exe -inputFile Evencopy.ps1 -outputFile Evencopy.exe -iconFile icon.ico -title 'Evencopy' -product 'Evencopy' -version '1.0.1.0' -noConsole -STA -DPIAware -noOutput
+Invoke-ps2exe -inputFile Evencopy.ps1 -outputFile Evencopy.exe -iconFile icon.ico -title 'Evencopy' -product 'Evencopy' -version '1.0.2.0' -noConsole -STA -DPIAware -noOutput
 ```
 
 ## Changelog

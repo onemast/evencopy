@@ -1,5 +1,5 @@
 # Evencopy - WPF window over a Robocopy mirror engine, driven by config.ini
-$appVersion = '1.0.1'
+$appVersion = '1.0.2'
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Drawing, System.Windows.Forms
 
@@ -805,40 +805,42 @@ function Format-When {
     return $when.ToString('MMM d') + ", $time"
 }
 
-# Describe the most recent run from the top block of the log file
-function Get-LastBackupText {
+# Describe the most recent run from the top block of the log file: the text, the result and its color
+function Get-LastBackup {
     param([string]$logFile)
-    if (-not $logFile -or -not (Test-Path -LiteralPath $logFile)) { return "Last backup: none yet" }
+    if (-not $logFile -or -not (Test-Path -LiteralPath $logFile)) { return @{ Text = "Last backup: none yet"; Result = ''; Color = 'Dim' } }
     $block = @()
     foreach ($line in (Get-Content -LiteralPath $logFile -TotalCount 80)) {
         $block += $line
         if ($line -like 'Backup Ended:*') { break }
     }
     $ended = $block | Where-Object { $_ -like 'Backup Ended:*' } | Select-Object -First 1
-    if (-not $ended) { return "Last backup: none yet" }
+    if (-not $ended) { return @{ Text = "Last backup: none yet"; Result = ''; Color = 'Dim' } }
     [datetime]$when = [datetime]::MinValue
-    if (-not [datetime]::TryParse(($ended -replace '^Backup Ended:\s*', ''), [ref]$when)) { return "Last backup: unknown" }
+    if (-not [datetime]::TryParse(($ended -replace '^Backup Ended:\s*', ''), [ref]$when)) { return @{ Text = "Last backup: unknown"; Result = ''; Color = 'Dim' } }
 
     $text = ($block -join "`n")
-    $result = 'OK'
-    if ($text -match 'CANCELLED') { $result = 'cancelled' }
-    elseif ($text -match 'ERR\(\d+\)' -or $text -notmatch "Errors:\s*`n\s*None") { $result = 'with errors' }
-    return "Last backup: " + (Format-When $when) + ", $result"
+    $result = 'OK'; $color = 'Green'
+    if ($text -cmatch '(?m)^STOPPED: ') { $result = 'stopped'; $color = 'Red' }
+    elseif ($text -cmatch '(?m)^CANCELLED by user') { $result = 'cancelled'; $color = 'Yellow' }
+    elseif (@([regex]::Matches($text, 'ERR\((\d+)\)') | Where-Object { [int]$_.Groups[1].Value -ge 16 }).Count -gt 0) { $result = 'failed'; $color = 'Red' }
+    elseif ($text -match 'ERR\(\d+\)' -or $text -notmatch "Errors:\s*`n\s*None") { $result = 'with errors'; $color = 'Yellow' }
+    return @{ Text = "Last backup: " + (Format-When $when) + ", "; Result = $result; Color = $color }
 }
 
-# Describe when the next scheduled run happens, from the real task
-function Get-NextBackupText {
+# Describe when the next scheduled run happens, from the real task: the text and its color
+function Get-NextBackup {
     param($schedule)
     $task = Get-BackupTask
     if (-not $task) {
         if ($schedule -and $schedule.Frequency -ne 'Manual') {
-            return "Schedule is not active on this PC. Open Settings and click Save to turn it on."
+            return @{ Text = "Schedule is not active. Open Settings and click Save."; Color = 'Yellow' }
         }
-        return "Next backup: On Demand"
+        return @{ Text = "Next backup: On Demand"; Color = 'Dim' }
     }
     $info = $task | Get-ScheduledTaskInfo
-    if ($info.NextRunTime) { return "Next backup: " + (Format-When $info.NextRunTime) }
-    return "Next backup: scheduled"
+    if ($info.NextRunTime) { return @{ Text = "Next backup: " + (Format-When $info.NextRunTime); Color = 'Dim' } }
+    return @{ Text = "Next backup: scheduled"; Color = 'Dim' }
 }
 
 # -----------------------------------------
@@ -1549,8 +1551,17 @@ function Update-Info {
     try {
         $cfg = Get-Config -Raw
         $log = ([string]$cfg.LogFile) -ireplace '%USERPROFILE%', $env:USERPROFILE.Replace('$', '$$')
-        $ui.InfoText.Text = Get-LastBackupText $log
-        $ui.NextText.Text = Get-NextBackupText $cfg.Schedule
+        $last = Get-LastBackup $log
+        $ui.InfoText.Text = $last.Text
+        # Only the result word is colored
+        if ($last.Result) {
+            $word = New-Object Windows.Documents.Run $last.Result
+            $word.Foreground = $colors[$last.Color]
+            $ui.InfoText.Inlines.Add($word)
+        }
+        $next = Get-NextBackup $cfg.Schedule
+        $ui.NextText.Text = $next.Text
+        $ui.NextText.Foreground = $colors[$next.Color]
     } catch {
         $ui.InfoText.Text = ''
         $ui.NextText.Text = ''
@@ -2127,7 +2138,7 @@ function Complete-Run {
     } else {
         $copiedLine = "Nothing needed copying"
     }
-    $ui.BytesText.Text = $copiedLine + "`n" + "Backup now holds " + (Format-Bytes $r.HeldBytes) + " in " + ('{0:N0}' -f $r.HeldFiles) + " files"
+    $ui.BytesText.Text = $copiedLine + "`n" + "Backup now holds " + (Format-Bytes $r.HeldBytes) + " in " + ('{0:N0}' -f $r.HeldFiles) + $(if ($r.HeldFiles -eq 1) { ' file' } else { ' files' })
     if ($r.WorstExit -ge 16) {
         $ui.PctText.Text = 'Failed'
         $ui.Bar.Foreground = $colors.Red
@@ -2391,15 +2402,17 @@ function Stop-Backup {
     Update-Info
 }
 
-# Unexpected failure mid-run: stop cleanly and show why
+# Unexpected failure mid-run: log it, stop cleanly and show why
 function Stop-WithError {
     param([string]$message)
     $script:lastOutcome = 'stopped'
     $script:lastMessage = $message
+    if ($script:run) { try { Write-RunLog ("STOPPED: " + ($message -replace '\s+', ' ')) } catch {} }
     Clear-Run
     $ui.PctText.Text = 'Stopped'
     $ui.Bar.Foreground = $colors.Red
     Set-Status ("Backup stopped: " + $message) 'Red'
+    Update-Info
 }
 
 # -----------------------------------------
