@@ -1,6 +1,6 @@
 # Evencopy
 
-Evencopy is not a regular backup tool. Instead of piling up old versions or packing your files into archives, it keeps one exact copy of your files and folders on another drive.
+Evencopy brings the power of Microsoft's Robocopy engine into a simple graphical interface. Create and maintain an exact 1:1 mirror of your files and folders with incremental synchronization, preserving their original format and directory structure.
 
 For Windows, on demand or on a schedule. One `Evencopy.exe`, fully portable.
 
