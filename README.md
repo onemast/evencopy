@@ -4,8 +4,6 @@ Evencopy brings the power of Microsoft's Robocopy engine into a simple graphical
 
 For Windows, on demand or on a schedule. One `Evencopy.exe`, fully portable.
 
-Under the hood it is a PowerShell/WPF front end over Robocopy, built for one job: reliable 1:1 local mirrors (media libraries, a user profile) to external drives.
-
 ## Features
 
 - Plain files: open the backup in File Explorer on any PC, no app needed to get files back
